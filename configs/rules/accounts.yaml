@@ -1,0 +1,231 @@
+# Validation Rules for Accounts Entity
+# These rules are applied during the validation phase of migration
+
+entity: accounts
+version: "1.0"
+description: "Validation rules for customer accounts"
+
+rules:
+  #############################################################################
+  # SCHEMA RULES
+  # Validate data types, formats, and required fields
+  #############################################################################
+  schema:
+    - field: account_id
+      type: string
+      required: true
+      pattern: "^ACC-[0-9]{8}$"
+      message: "Account ID must be in format ACC-XXXXXXXX"
+      suggestion: "Pad numeric portion with leading zeros"
+      
+    - field: account_number
+      type: string
+      required: true
+      min_length: 10
+      max_length: 10
+      pattern: "^[0-9]{10}$"
+      message: "Account number must be exactly 10 digits"
+      suggestion: "Pad with leading zeros if shorter"
+      
+    - field: customer_id
+      type: string
+      required: true
+      pattern: "^CUS-[0-9]{6}$"
+      message: "Customer ID must be in format CUS-XXXXXX"
+      
+    - field: branch_code
+      type: string
+      required: true
+      max_length: 10
+      message: "Branch code is required"
+      
+    - field: account_type
+      type: string
+      required: true
+      enum:
+        - CHECKING
+        - SAVINGS
+        - MONEY_MARKET
+        - CD
+        - IRA
+        - LOAN
+        - CREDIT
+      message: "Invalid account type"
+      
+    - field: status
+      type: string
+      required: true
+      enum:
+        - ACTIVE
+        - INACTIVE
+        - CLOSED
+        - SUSPENDED
+        - DORMANT
+        - PENDING
+      message: "Invalid account status"
+      
+    - field: balance
+      type: decimal
+      required: true
+      precision: 2
+      min: -999999999.99
+      max: 999999999.99
+      message: "Balance must be a valid decimal"
+      
+    - field: available_balance
+      type: decimal
+      required: false
+      precision: 2
+      
+    - field: open_date
+      type: date
+      required: true
+      min: "1950-01-01"
+      max: "now"
+      message: "Open date must be a valid past date"
+      
+    - field: close_date
+      type: date
+      required: false
+      min: "1950-01-01"
+      max: "now"
+      
+    - field: interest_rate
+      type: decimal
+      required: false
+      min: 0
+      max: 100
+      precision: 4
+
+  #############################################################################
+  # BUSINESS RULES
+  # Validate business logic and constraints
+  #############################################################################
+  business:
+    - name: closed_account_zero_balance
+      description: "Closed accounts must have zero balance"
+      condition: "status == 'CLOSED' && balance != 0"
+      severity: error
+      message: "Closed account has non-zero balance (${balance})"
+      suggestion: "Set balance to 0 or verify account status"
+      
+    - name: closed_account_has_close_date
+      description: "Closed accounts must have a close date"
+      condition: "status == 'CLOSED' && close_date == null"
+      severity: error
+      message: "Closed account missing close date"
+      suggestion: "Set close date or verify account status"
+      
+    - name: close_date_after_open_date
+      description: "Close date must be after open date"
+      condition: "close_date != null && close_date < open_date"
+      severity: error
+      message: "Close date (${close_date}) is before open date (${open_date})"
+      suggestion: "Verify dates are correct"
+      
+    - name: dormant_account_criteria
+      description: "Dormant accounts should have no activity for 12+ months"
+      condition: "status == 'DORMANT' && last_activity_date > date_sub(now(), '12 months')"
+      severity: warning
+      message: "Account marked dormant but has recent activity"
+      suggestion: "Verify dormancy status or update last_activity_date"
+      
+    - name: suspended_requires_reason
+      description: "Suspended accounts must have suspension reason"
+      condition: "status == 'SUSPENDED' && (suspension_reason == null || suspension_reason == '')"
+      severity: error
+      message: "Suspended account missing suspension reason"
+      suggestion: "Add suspension reason or change status"
+      
+    - name: negative_balance_for_deposit_accounts
+      description: "Deposit accounts should not have negative balance"
+      condition: "account_type in ['CHECKING', 'SAVINGS', 'MONEY_MARKET'] && balance < 0"
+      severity: warning
+      message: "Deposit account has negative balance"
+      suggestion: "Verify balance or account type"
+      
+    - name: available_balance_consistency
+      description: "Available balance should not exceed balance"
+      condition: "available_balance != null && available_balance > balance"
+      severity: warning
+      message: "Available balance exceeds account balance"
+      suggestion: "Verify available_balance calculation"
+
+  #############################################################################
+  # REFERENTIAL INTEGRITY RULES
+  # Validate foreign key relationships
+  #############################################################################
+  referential:
+    - name: customer_exists
+      description: "Customer must exist in customers table"
+      foreign_key:
+        field: customer_id
+        references:
+          table: customers
+          field: customer_id
+      severity: error
+      message: "Customer ${customer_id} not found"
+      suggestion: "Verify customer exists or migrate customer first"
+      
+    - name: branch_exists
+      description: "Branch must exist in branches table"
+      lookup:
+        field: branch_code
+        table: branches
+        column: branch_code
+      severity: error
+      message: "Branch ${branch_code} not found"
+      suggestion: "Verify branch code or add to reference data"
+      
+    - name: account_type_valid
+      description: "Account type must exist in account_types table"
+      lookup:
+        field: account_type
+        table: account_types
+        column: type_code
+      severity: error
+      message: "Account type ${account_type} not found in reference table"
+
+#############################################################################
+# AUTO-CORRECTION RULES
+# Automatic fixes for common issues
+#############################################################################
+auto_corrections:
+  - name: pad_account_number
+    description: "Pad account numbers shorter than 10 digits"
+    error_pattern: "Account number must be exactly 10 digits"
+    condition: "len(account_number) < 10 && is_numeric(account_number)"
+    action: "pad_left(account_number, 10, '0')"
+    
+  - name: pad_account_id
+    description: "Fix account ID format"
+    error_pattern: "Account ID must be in format"
+    condition: "starts_with(account_id, 'ACC-') && len(account_id) < 12"
+    action: "concat('ACC-', pad_left(substring(account_id, 4), 8, '0'))"
+    
+  - name: set_closed_balance_zero
+    description: "Set balance to zero for closed accounts"
+    error_pattern: "Closed account has non-zero balance"
+    condition: "status == 'CLOSED' && abs(balance) < 0.01"
+    action: "set(balance, 0)"
+    requires_review: false
+    
+  - name: default_close_date_for_closed
+    description: "Set default close date for closed accounts"
+    error_pattern: "Closed account missing close date"
+    condition: "status == 'CLOSED' && close_date == null"
+    action: "set(close_date, last_activity_date ?? open_date)"
+    requires_review: true
+    
+  - name: normalize_status
+    description: "Normalize legacy status codes"
+    error_pattern: "Invalid account status"
+    mappings:
+      "A": "ACTIVE"
+      "I": "INACTIVE"
+      "C": "CLOSED"
+      "S": "SUSPENDED"
+      "D": "DORMANT"
+      "P": "PENDING"
+      "OPEN": "ACTIVE"
+      "FROZEN": "SUSPENDED"
