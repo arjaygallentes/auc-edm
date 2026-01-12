@@ -1,0 +1,344 @@
+# Entity Configuration for Data Migration
+# This file defines all entities to be migrated with their tier classification
+# and processing configuration.
+
+version: "1.0"
+
+defaults:
+  extract:
+    batch_size: 10000
+    parallelism: 4
+  validate:
+    batch_size: 5000
+  load:
+    batch_size: 10000
+    
+# Database connection references
+connections:
+  legacy:
+    name: LegacyDB
+    type: sqlserver
+  target:
+    name: TargetDB
+    type: sqlserver
+
+entities:
+  #############################################################################
+  # TIER 1: HIGH VOLUME (>100M rows)
+  # Strategy: Parallel partitioned extraction with streaming validation
+  #############################################################################
+  
+  - name: transactions
+    tier: 1
+    description: "Financial transactions - highest volume table"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: Transactions
+    target:
+      database: TargetDB
+      schema: dbo
+      table: Transactions
+    primary_key: transaction_id
+    estimated_rows: 350000000
+    dependencies:
+      - accounts
+      - customers
+    config:
+      extract:
+        strategy: partition_parallel
+        partition_column: transaction_date
+        partition_interval: "1 month"
+        batch_size: 50000
+        parallelism: 8
+      validate:
+        strategy: streaming
+        buffer_size: 10000
+        rules_file: transactions.yaml
+      load:
+        strategy: bulk_insert
+        batch_size: 50000
+        use_tablock: true
+        
+  - name: audit_logs
+    tier: 1
+    description: "System audit logs"
+    source:
+      database: LegacyDB
+      schema: audit
+      table: SystemLogs
+    primary_key: log_id
+    estimated_rows: 500000000
+    dependencies: []
+    config:
+      extract:
+        strategy: partition_parallel
+        partition_column: log_id
+        partition_type: hash
+        partition_count: 100
+        batch_size: 100000
+        parallelism: 12
+      validate:
+        strategy: streaming
+        buffer_size: 20000
+      load:
+        strategy: bulk_insert
+        use_tablock: true
+
+  - name: transaction_details
+    tier: 1
+    description: "Transaction line items"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: TransactionDetails
+    primary_key: detail_id
+    estimated_rows: 800000000
+    dependencies:
+      - transactions
+    config:
+      extract:
+        strategy: partition_parallel
+        partition_column: transaction_id
+        partition_type: range
+        batch_size: 100000
+        parallelism: 10
+
+  #############################################################################
+  # TIER 2: MEDIUM VOLUME (1M - 100M rows)
+  # Strategy: Cursor-based batch extraction with batch validation
+  #############################################################################
+  
+  - name: accounts
+    tier: 2
+    description: "Customer accounts"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: Accounts
+    primary_key: account_id
+    estimated_rows: 15000000
+    dependencies:
+      - customers
+      - branches
+      - account_types
+    config:
+      extract:
+        strategy: cursor_batch
+        order_column: account_id
+        batch_size: 10000
+        parallelism: 4
+      validate:
+        strategy: batch
+        batch_size: 5000
+        rules_file: accounts.yaml
+      load:
+        strategy: upsert
+        match_columns:
+          - account_id
+
+  - name: customers
+    tier: 2
+    description: "Customer master data"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: Customers
+    primary_key: customer_id
+    estimated_rows: 8000000
+    dependencies:
+      - branches
+      - regions
+      - customer_types
+    config:
+      extract:
+        strategy: cursor_batch
+        order_column: customer_id
+        batch_size: 10000
+        parallelism: 4
+      validate:
+        rules_file: customers.yaml
+
+  - name: orders
+    tier: 2
+    description: "Sales orders"
+    source:
+      database: LegacyDB
+      schema: sales
+      table: Orders
+    primary_key: order_id
+    estimated_rows: 25000000
+    dependencies:
+      - customers
+      - products
+
+  - name: payments
+    tier: 2
+    description: "Payment records"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: Payments
+    primary_key: payment_id
+    estimated_rows: 45000000
+    dependencies:
+      - accounts
+      - payment_methods
+
+  - name: account_balances
+    tier: 2
+    description: "Historical account balances"
+    source:
+      database: LegacyDB
+      schema: dbo
+      table: AccountBalances
+    primary_key: balance_id
+    estimated_rows: 60000000
+    dependencies:
+      - accounts
+
+  #############################################################################
+  # TIER 3: LOW VOLUME (<1M rows)
+  # Strategy: Full table load with in-memory validation
+  #############################################################################
+  
+  # Reference Data - No Dependencies (Load First)
+  - name: branches
+    tier: 3
+    description: "Branch/location reference data"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: Branches
+    primary_key: branch_code
+    estimated_rows: 500
+    dependencies: []
+    config:
+      extract:
+        strategy: full_load
+      validate:
+        strategy: in_memory
+
+  - name: regions
+    tier: 3
+    description: "Geographic regions"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: Regions
+    primary_key: region_id
+    estimated_rows: 50
+    dependencies: []
+
+  - name: currencies
+    tier: 3
+    description: "Currency codes"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: Currencies
+    primary_key: currency_code
+    estimated_rows: 180
+    dependencies: []
+
+  - name: countries
+    tier: 3
+    description: "Country reference"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: Countries
+    primary_key: country_code
+    estimated_rows: 250
+    dependencies: []
+
+  - name: status_codes
+    tier: 3
+    description: "System status codes"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: StatusCodes
+    primary_key: status_code
+    estimated_rows: 100
+    dependencies: []
+
+  - name: account_types
+    tier: 3
+    description: "Account type definitions"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: AccountTypes
+    primary_key: type_code
+    estimated_rows: 25
+    dependencies: []
+
+  - name: customer_types
+    tier: 3
+    description: "Customer type definitions"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: CustomerTypes
+    primary_key: type_code
+    estimated_rows: 10
+    dependencies: []
+
+  - name: payment_methods
+    tier: 3
+    description: "Payment method types"
+    source:
+      database: LegacyDB
+      schema: ref
+      table: PaymentMethods
+    primary_key: method_code
+    estimated_rows: 20
+    dependencies: []
+
+  - name: products
+    tier: 3
+    description: "Product catalog"
+    source:
+      database: LegacyDB
+      schema: catalog
+      table: Products
+    primary_key: product_id
+    estimated_rows: 50000
+    dependencies:
+      - product_categories
+
+  - name: product_categories
+    tier: 3
+    description: "Product categories"
+    source:
+      database: LegacyDB
+      schema: catalog
+      table: Categories
+    primary_key: category_id
+    estimated_rows: 500
+    dependencies: []
+
+  - name: employees
+    tier: 3
+    description: "Employee records"
+    source:
+      database: LegacyDB
+      schema: hr
+      table: Employees
+    primary_key: employee_id
+    estimated_rows: 5000
+    dependencies:
+      - branches
+      - departments
+
+  - name: departments
+    tier: 3
+    description: "Department reference"
+    source:
+      database: LegacyDB
+      schema: hr
+      table: Departments
+    primary_key: dept_id
+    estimated_rows: 100
+    dependencies: []
