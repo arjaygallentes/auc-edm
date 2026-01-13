@@ -1,0 +1,514 @@
+# Relationship Configuration for Data Migration
+# This file defines foreign key relationships and resolution strategies
+# for high-performance migration of tables with surrogate keys.
+
+version: "1.0"
+
+# Global settings
+settings:
+  # Default cache size for mapping tables (entries per entity)
+  default_cache_size: 1000000
+  
+  # Maximum batch size for FK lookup operations
+  batch_lookup_size: 10000
+  
+  # Default number of parallel workers for FK resolution
+  parallel_workers: 8
+  
+  # Memory limit for caching (MB)
+  cache_memory_limit_mb: 4096
+  
+  # Strategy for handling missing FK references
+  # Options: quarantine, set_null, fail
+  default_on_missing: quarantine
+
+# Mapping table configuration
+mapping_tables:
+  # Schema for mapping tables
+  schema: mapping
+  
+  # Partition strategy for high-volume mapping tables
+  partition_strategy:
+    enabled: true
+    threshold_rows: 10000000  # Partition tables > 10M rows
+    partition_count: 100       # Number of hash partitions
+    
+  # Index configuration
+  indexes:
+    - type: clustered
+      columns: [legacy_id]
+    - type: nonclustered
+      columns: [target_id]
+
+# Entity-specific relationship configurations
+entities:
+  #############################################################################
+  # TIER 3: REFERENCE DATA (No FKs typically, loaded first)
+  #############################################################################
+  
+  branches:
+    tier: 3
+    foreign_keys: []  # No dependencies
+    natural_key: branch_code  # Can be used for lookup
+    
+  regions:
+    tier: 3
+    foreign_keys: []
+    natural_key: region_code
+    
+  currencies:
+    tier: 3
+    foreign_keys: []
+    natural_key: currency_code
+    
+  countries:
+    tier: 3
+    foreign_keys: []
+    natural_key: country_code
+    
+  status_codes:
+    tier: 3
+    foreign_keys: []
+    natural_key: status_code
+    
+  account_types:
+    tier: 3
+    foreign_keys: []
+    natural_key: type_code
+    
+  customer_types:
+    tier: 3
+    foreign_keys: []
+    natural_key: type_code
+    
+  payment_methods:
+    tier: 3
+    foreign_keys: []
+    natural_key: method_code
+
+  product_categories:
+    tier: 3
+    foreign_keys: []
+    natural_key: category_code
+
+  departments:
+    tier: 3
+    foreign_keys: []
+    natural_key: dept_code
+
+  #############################################################################
+  # TIER 3: REFERENCE DATA WITH DEPENDENCIES
+  #############################################################################
+  
+  products:
+    tier: 3
+    foreign_keys:
+      - name: fk_category
+        source_field: category_id
+        target_entity: product_categories
+        target_field: category_id
+        resolution_strategy: natural_key
+        natural_key_field: category_code
+        required: true
+        on_missing: quarantine
+    natural_key: product_code
+    
+  employees:
+    tier: 3
+    foreign_keys:
+      - name: fk_branch
+        source_field: branch_id
+        target_entity: branches
+        target_field: branch_code
+        resolution_strategy: natural_key
+        natural_key_field: branch_code
+        required: true
+        
+      - name: fk_department
+        source_field: dept_id
+        target_entity: departments
+        target_field: dept_code
+        resolution_strategy: natural_key
+        natural_key_field: dept_code
+        required: true
+
+  #############################################################################
+  # TIER 2: CORE ENTITIES
+  #############################################################################
+  
+  customers:
+    tier: 2
+    estimated_rows: 8000000
+    
+    foreign_keys:
+      - name: fk_home_branch
+        source_field: home_branch_id
+        target_entity: branches
+        target_field: branch_code
+        resolution_strategy: natural_key
+        natural_key_field: branch_code
+        required: true
+        on_missing: quarantine
+        
+      - name: fk_region
+        source_field: region_id
+        target_entity: regions
+        target_field: region_code
+        resolution_strategy: natural_key
+        natural_key_field: region_code
+        required: false
+        on_missing: set_null
+        
+      - name: fk_customer_type
+        source_field: customer_type_code
+        target_entity: customer_types
+        target_field: type_code
+        resolution_strategy: natural_key
+        natural_key_field: type_code
+        required: true
+        
+      - name: fk_country
+        source_field: country_code
+        target_entity: countries
+        target_field: country_code
+        resolution_strategy: natural_key
+        natural_key_field: country_code
+        required: true
+    
+    # Resolution configuration
+    resolution:
+      strategy: batch_sequential
+      batch_size: 50000
+      cache_parent_entities: [branches, regions, customer_types, countries]
+      
+    # Natural key for this entity (used by children)
+    natural_key: customer_number  # Business identifier (e.g., CUS-000001)
+
+  accounts:
+    tier: 2
+    estimated_rows: 15000000
+    
+    foreign_keys:
+      - name: fk_customer
+        source_field: customer_id
+        target_entity: customers
+        target_field: customer_id
+        resolution_strategy: mapping_table  # Must use mapping (surrogate key)
+        required: true
+        on_missing: quarantine
+        
+      - name: fk_home_branch
+        source_field: home_branch_id
+        target_entity: branches
+        target_field: branch_code
+        resolution_strategy: natural_key
+        natural_key_field: branch_code
+        required: true
+        
+      - name: fk_account_type
+        source_field: account_type_code
+        target_entity: account_types
+        target_field: type_code
+        resolution_strategy: natural_key
+        natural_key_field: type_code
+        required: true
+        
+      - name: fk_currency
+        source_field: currency_code
+        target_entity: currencies
+        target_field: currency_code
+        resolution_strategy: natural_key
+        natural_key_field: currency_code
+        required: true
+    
+    resolution:
+      strategy: batch_sequential
+      batch_size: 50000
+      cache_parent_entities: [customers, branches, account_types, currencies]
+      preload_customer_cache: true  # Preload full customer mapping (8M entries)
+      
+    natural_key: account_number  # 10-digit account number
+
+  orders:
+    tier: 2
+    estimated_rows: 25000000
+    
+    foreign_keys:
+      - name: fk_customer
+        source_field: customer_id
+        target_entity: customers
+        target_field: customer_id
+        resolution_strategy: mapping_table
+        required: true
+        
+      - name: fk_product
+        source_field: product_id
+        target_entity: products
+        target_field: product_code
+        resolution_strategy: natural_key
+        natural_key_field: product_code
+        required: true
+    
+    resolution:
+      strategy: batch_sequential
+      batch_size: 50000
+
+  payments:
+    tier: 2
+    estimated_rows: 45000000
+    
+    foreign_keys:
+      - name: fk_account
+        source_field: account_id
+        target_entity: accounts
+        target_field: account_id
+        resolution_strategy: mapping_table
+        required: true
+        
+      - name: fk_payment_method
+        source_field: payment_method_code
+        target_entity: payment_methods
+        target_field: method_code
+        resolution_strategy: natural_key
+        natural_key_field: method_code
+        required: true
+    
+    resolution:
+      strategy: batch_parallel
+      batch_size: 100000
+      parallelism: 4
+
+  account_balances:
+    tier: 2
+    estimated_rows: 60000000
+    
+    foreign_keys:
+      - name: fk_account
+        source_field: account_id
+        target_entity: accounts
+        target_field: account_id
+        resolution_strategy: mapping_table
+        required: true
+    
+    resolution:
+      strategy: batch_parallel
+      batch_size: 100000
+      parallelism: 6
+
+  #############################################################################
+  # TIER 1: HIGH VOLUME ENTITIES
+  #############################################################################
+  
+  transactions:
+    tier: 1
+    estimated_rows: 350000000
+    
+    foreign_keys:
+      - name: fk_account
+        source_field: account_id
+        target_entity: accounts
+        target_field: account_id
+        resolution_strategy: mapping_table
+        required: true
+        on_missing: quarantine
+        
+      - name: fk_customer
+        source_field: customer_id
+        target_entity: customers
+        target_field: customer_id
+        resolution_strategy: mapping_table
+        required: true
+        on_missing: quarantine
+        
+      - name: fk_originating_branch
+        source_field: originating_branch_id
+        target_entity: branches
+        target_field: branch_code
+        resolution_strategy: natural_key
+        natural_key_field: branch_code
+        required: false
+        on_missing: set_null
+        
+      - name: fk_currency
+        source_field: currency_code
+        target_entity: currencies
+        target_field: currency_code
+        resolution_strategy: natural_key
+        natural_key_field: currency_code
+        required: true
+    
+    # High-performance resolution configuration
+    resolution:
+      strategy: batch_parallel
+      batch_size: 100000
+      parallelism: 10
+      
+      # Cache configuration for parent entities
+      cache_config:
+        accounts:
+          strategy: full_cache  # 15M entries (~1.5GB)
+          preload: true
+        customers:
+          strategy: full_cache  # 8M entries (~800MB)
+          preload: true
+        branches:
+          strategy: full_cache  # 500 entries
+          preload: true
+        currencies:
+          strategy: full_cache  # 180 entries
+          preload: true
+      
+      # Deferred constraint strategy for maximum throughput
+      use_deferred_constraints: true
+      validate_after_load: true
+
+  transaction_details:
+    tier: 1
+    estimated_rows: 800000000
+    
+    foreign_keys:
+      - name: fk_transaction
+        source_field: transaction_id
+        target_entity: transactions
+        target_field: transaction_id
+        resolution_strategy: mapping_table
+        required: true
+        on_missing: quarantine
+        
+      - name: fk_product
+        source_field: product_id
+        target_entity: products
+        target_field: product_code
+        resolution_strategy: natural_key
+        natural_key_field: product_code
+        required: false
+        on_missing: set_null
+    
+    resolution:
+      strategy: batch_parallel
+      batch_size: 100000
+      parallelism: 12
+      
+      cache_config:
+        transactions:
+          strategy: partitioned_cache  # Too large for full cache
+          partition_count: 100
+          entries_per_partition: 1000000
+        products:
+          strategy: full_cache
+          preload: true
+      
+      use_deferred_constraints: true
+
+  audit_logs:
+    tier: 1
+    estimated_rows: 500000000
+    
+    foreign_keys:
+      - name: fk_user
+        source_field: user_id
+        target_entity: employees
+        target_field: employee_id
+        resolution_strategy: mapping_table
+        required: false
+        on_missing: set_null  # Audit logs may reference deleted users
+    
+    resolution:
+      strategy: batch_parallel
+      batch_size: 100000
+      parallelism: 12
+      
+      # Audit logs are less critical for FK resolution
+      # Use relaxed strategy
+      cache_config:
+        employees:
+          strategy: lru_cache
+          max_entries: 100000
+
+#############################################################################
+# MIGRATION PHASES (Generated from dependency graph)
+#############################################################################
+
+phases:
+  - name: phase_1_reference_no_deps
+    description: "Reference data with no dependencies"
+    entities:
+      - branches
+      - regions
+      - currencies
+      - countries
+      - status_codes
+      - account_types
+      - customer_types
+      - payment_methods
+      - product_categories
+      - departments
+    parallel: true
+    max_concurrent: 10
+    
+  - name: phase_2_reference_with_deps
+    description: "Reference data with dependencies"
+    entities:
+      - products
+      - employees
+    parallel: true
+    max_concurrent: 2
+    
+  - name: phase_3_core_customers
+    description: "Customer master data"
+    entities:
+      - customers
+    parallel: false  # Single entity, but high volume
+    
+  - name: phase_4_core_accounts
+    description: "Account data (depends on customers)"
+    entities:
+      - accounts
+    parallel: false
+    
+  - name: phase_5_core_secondary
+    description: "Secondary core entities"
+    entities:
+      - orders
+      - payments
+      - account_balances
+    parallel: true
+    max_concurrent: 3
+    
+  - name: phase_6_high_volume
+    description: "High-volume transaction data"
+    entities:
+      - transactions
+    parallel: false
+    
+  - name: phase_7_transaction_details
+    description: "Transaction details (depends on transactions)"
+    entities:
+      - transaction_details
+    parallel: false
+    
+  - name: phase_8_audit
+    description: "Audit logs (can run in parallel with phase 7)"
+    entities:
+      - audit_logs
+    parallel: false
+
+#############################################################################
+# CONSTRAINT MANAGEMENT
+#############################################################################
+
+constraint_management:
+  # Strategy for FK constraints during load
+  strategy: deferred
+  
+  # Tables to disable constraints on (Tier 1)
+  disable_constraints_tables:
+    - transactions
+    - transaction_details
+    - audit_logs
+    
+  # Validation after load
+  validate_after_load: true
+  
+  # Action on validation failure
+  on_validation_failure: quarantine_orphans
