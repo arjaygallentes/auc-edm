@@ -1,0 +1,512 @@
+# Foreign Key Relationship Configuration for Post-Transformation Key Mapping
+# 
+# This file defines how foreign key columns are resolved after data transformation
+# when source keys are no longer available in the target schema.
+#
+# See: docs/adr/ADR-007-post-transformation-key-mapping.md
+# See: docs/design/08-FK-RESOLUTION-PATTERNS.md
+
+version: "1.0"
+
+# Global settings for FK resolution
+settings:
+  # Default batch size for FK update operations
+  default_batch_size: 50000
+  
+  # Maximum parallel FK resolutions per entity
+  max_parallel_resolutions: 4
+  
+  # Retry configuration for transient failures
+  retry:
+    max_attempts: 3
+    backoff_seconds: 5
+    
+  # Cache settings for key lookup
+  cache:
+    enabled: true
+    max_entries_per_entity: 20000000  # 20M keys in memory max
+    segment_by_prefix: true           # Segment large caches by key prefix
+
+# FK Relationship Definitions
+# Grouped by child entity for efficient processing
+relationships:
+
+  ###############################################################################
+  # TRANSACTIONS ENTITY FK RELATIONSHIPS
+  # Tier 1: 300M+ rows - requires high-performance resolution
+  ###############################################################################
+  
+  - name: transactions_to_accounts
+    description: "Transaction's owning account reference"
+    child_entity: transactions
+    parent_entity: accounts
+    tier: 1
+    type: SIMPLE
+    
+    source:
+      column: account_id
+      format: "^ACC-[0-9]{8}$"        # Source key format for validation
+      
+    target:
+      column: account_id
+      format: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"  # UUID
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT           # account_id is required
+      not_found_handling: QUARANTINE  # Missing account → quarantine transaction
+      
+    performance:
+      batch_size: 100000              # Higher batch for Tier 1
+      use_tablock: true
+      parallel_segments: 16           # 16 parallel workers by key prefix
+
+  - name: transactions_to_customers
+    description: "Transaction's customer reference"
+    child_entity: transactions
+    parent_entity: customers
+    tier: 1
+    type: SIMPLE
+    
+    source:
+      column: customer_id
+      format: "^CUS-[0-9]{6}$"
+      
+    target:
+      column: customer_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: PRESERVE         # Some transactions may not have customer
+      not_found_handling: QUARANTINE
+      
+    performance:
+      batch_size: 100000
+      use_tablock: true
+
+  ###############################################################################
+  # TRANSFERS ENTITY FK RELATIONSHIPS  
+  # Multiple FK columns to same parent entity
+  ###############################################################################
+  
+  - name: transfers_from_account
+    description: "Transfer source account"
+    child_entity: transfers
+    parent_entity: accounts
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: from_account_id
+      
+    target:
+      column: from_account_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  - name: transfers_to_account
+    description: "Transfer destination account"
+    child_entity: transfers
+    parent_entity: accounts
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: to_account_id
+      
+    target:
+      column: to_account_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # ACCOUNTS ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: accounts_to_customers
+    description: "Account's owning customer"
+    child_entity: accounts
+    parent_entity: customers
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: customer_id
+      
+    target:
+      column: customer_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  - name: accounts_to_branches
+    description: "Account's home branch"
+    child_entity: accounts
+    parent_entity: branches
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: branch_code
+      
+    target:
+      column: branch_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  - name: accounts_to_account_types
+    description: "Account type reference"
+    child_entity: accounts
+    parent_entity: account_types
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: account_type
+      
+    target:
+      column: account_type_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # CUSTOMERS ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: customers_to_branches
+    description: "Customer's primary branch"
+    child_entity: customers
+    parent_entity: branches
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: branch_code
+      
+    target:
+      column: primary_branch_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: PRESERVE          # Branch is optional for customers
+      not_found_handling: SET_NULL
+
+  - name: customers_to_regions
+    description: "Customer's geographic region"
+    child_entity: customers
+    parent_entity: regions
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: region_code
+      
+    target:
+      column: region_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: PRESERVE
+      not_found_handling: SET_NULL
+
+  ###############################################################################
+  # EMPLOYEES ENTITY FK RELATIONSHIPS
+  # Includes composite key and self-referential patterns
+  ###############################################################################
+  
+  - name: employees_to_branches_composite
+    description: "Employee's branch assignment via composite key"
+    child_entity: employees
+    parent_entity: branches
+    tier: 3
+    type: COMPOSITE_TO_SIMPLE
+    
+    source:
+      columns:
+        - name: region_code
+          order: 1
+        - name: branch_code
+          order: 2
+          
+    target:
+      column: branch_id
+      
+    resolution:
+      strategy: COMPOSITE_REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+      
+    # After resolution, these columns can be dropped
+    cleanup:
+      drop_source_columns: true
+
+  - name: employees_to_manager
+    description: "Employee's manager (self-referential)"
+    child_entity: employees
+    parent_entity: employees            # Self-reference
+    tier: 3
+    type: SELF_REFERENTIAL
+    
+    source:
+      fk_column: manager_id
+      pk_column: employee_id
+      
+    target:
+      fk_column: manager_id
+      pk_column: employee_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: PRESERVE           # CEOs/root managers have NULL
+      not_found_handling: SET_NULL      # Orphans get NULL manager
+
+  - name: employees_to_departments
+    description: "Employee's department"
+    child_entity: employees
+    parent_entity: departments
+    tier: 3
+    type: SIMPLE
+    
+    source:
+      column: department_code
+      
+    target:
+      column: department_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # ORDERS ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: orders_to_customers
+    description: "Order's customer"
+    child_entity: orders
+    parent_entity: customers
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: customer_id
+      
+    target:
+      column: customer_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # ORDER_ITEMS ENTITY FK RELATIONSHIPS
+  # Composite FK example
+  ###############################################################################
+  
+  - name: order_items_to_orders
+    description: "Order item's parent order"
+    child_entity: order_items
+    parent_entity: orders
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: order_id
+      
+    target:
+      column: order_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  - name: order_items_to_products
+    description: "Order item's product reference"
+    child_entity: order_items
+    parent_entity: products
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: product_id
+      
+    target:
+      column: product_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # PAYMENTS ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: payments_to_accounts
+    description: "Payment's account"
+    child_entity: payments
+    parent_entity: accounts
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: account_id
+      
+    target:
+      column: account_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  - name: payments_to_payment_methods
+    description: "Payment method used"
+    child_entity: payments
+    parent_entity: payment_methods
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: payment_method_code
+      
+    target:
+      column: payment_method_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # ACCOUNT_BALANCES ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: account_balances_to_accounts
+    description: "Balance history's account"
+    child_entity: account_balances
+    parent_entity: accounts
+    tier: 2
+    type: SIMPLE
+    
+    source:
+      column: account_id
+      
+    target:
+      column: account_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+
+  ###############################################################################
+  # PRODUCTS ENTITY FK RELATIONSHIPS
+  ###############################################################################
+  
+  - name: products_to_categories
+    description: "Product's category"
+    child_entity: products
+    parent_entity: product_categories
+    tier: 3
+    type: SIMPLE
+    
+    source:
+      column: category_id
+      
+    target:
+      column: category_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: PRESERVE          # Uncategorized products allowed
+      not_found_handling: SET_NULL
+
+  ###############################################################################
+  # TRANSACTION_DETAILS ENTITY FK RELATIONSHIPS
+  # Tier 1: 800M+ rows
+  ###############################################################################
+  
+  - name: transaction_details_to_transactions
+    description: "Detail line's parent transaction"
+    child_entity: transaction_details
+    parent_entity: transactions
+    tier: 1
+    type: SIMPLE
+    
+    source:
+      column: transaction_id
+      
+    target:
+      column: transaction_id
+      
+    resolution:
+      strategy: REGISTRY_LOOKUP
+      null_handling: REJECT
+      not_found_handling: QUARANTINE
+      
+    performance:
+      batch_size: 200000              # Very high batch for Tier 1 child
+      use_tablock: true
+      parallel_segments: 20
+
+# Execution Order for FK Resolution
+# Ensures parent entities are fully resolved before children
+execution_order:
+  # Phase 1: Reference data (no FKs to resolve on these, but they're sources)
+  - phase: 1
+    entities:
+      - branches
+      - regions
+      - currencies
+      - countries
+      - status_codes
+      - account_types
+      - customer_types
+      - payment_methods
+      - product_categories
+      - departments
+      
+  # Phase 2: Core entities with reference FKs
+  - phase: 2
+    entities:
+      - products          # FK to product_categories
+      - customers         # FKs to branches, regions
+      
+  # Phase 3: Entities with FKs to Phase 2
+  - phase: 3
+    entities:
+      - employees         # FKs to branches (composite), departments, self-ref
+      - accounts          # FKs to customers, branches, account_types
+      - orders            # FK to customers
+      
+  # Phase 4: Entities with FKs to Phase 3
+  - phase: 4
+    entities:
+      - transfers         # FKs to accounts (from/to)
+      - payments          # FKs to accounts, payment_methods
+      - account_balances  # FK to accounts
+      - order_items       # FKs to orders, products
+      
+  # Phase 5: High-volume Tier 1 entities (last)
+  - phase: 5
+    entities:
+      - transactions          # FKs to accounts, customers
+      - transaction_details   # FK to transactions
